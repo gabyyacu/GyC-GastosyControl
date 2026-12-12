@@ -224,10 +224,22 @@ def inicializar_bd():
             nota TEXT,
             origen_carga TEXT DEFAULT 'manual',
             id_usuario_carga INTEGER REFERENCES usuarios(id_usuario),
+            solicitado_borrado_por INTEGER REFERENCES usuarios(id_usuario),
+            fecha_solicitud_borrado TIMESTAMP,
             estado_registro TEXT NOT NULL DEFAULT 'Activo',
             creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
+
+    if tipo_bd == "postgres":
+        cursor.execute("ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS solicitado_borrado_por INTEGER REFERENCES usuarios(id_usuario)")
+        cursor.execute("ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS fecha_solicitud_borrado TIMESTAMP")
+    else:
+        cols_mov = [c[1] for c in cursor.execute("PRAGMA table_info(movimientos)").fetchall()]
+        if "solicitado_borrado_por" not in cols_mov:
+            cursor.execute("ALTER TABLE movimientos ADD COLUMN solicitado_borrado_por INTEGER")
+        if "fecha_solicitud_borrado" not in cols_mov:
+            cursor.execute("ALTER TABLE movimientos ADD COLUMN fecha_solicitud_borrado TEXT")
 
     conexion.commit()
     conexion.close()
@@ -516,6 +528,14 @@ st.markdown("""
     }
     .mov-ingreso { border-left-color: #22d3ee; }
     .mov-transferencia { border-left-color: #a78bfa; }
+    .borrado-card {
+        background: rgba(127, 29, 29, 0.25);
+        border: 1px solid rgba(248, 113, 113, 0.55);
+        border-left: 5px solid #f87171;
+        padding: 14px 18px;
+        border-radius: 12px;
+        margin-bottom: 10px;
+    }
 
     @media (max-width: 768px) {
         .block-container {
@@ -549,7 +569,7 @@ st.markdown("""
             min-height: 46px !important;
             font-size: 16px !important;
         }
-        .caja-card > div, .mov-card > div {
+        .caja-card > div, .mov-card > div, .borrado-card > div {
             flex-wrap: wrap !important;
             gap: 6px !important;
         }
@@ -722,6 +742,10 @@ if id_emp_sel != st.session_state["id_empresa_activa"]:
 
 id_empresa_activa = int(st.session_state["id_empresa_activa"])
 fila_emp_act = df_empresas[df_empresas["id_empresa"] == id_empresa_activa].iloc[0]
+rol_actual = str(fila_emp_act["rol"]).strip().lower()
+es_admin = (rol_actual == "admin")
+
+st.sidebar.caption(f"Permisos en esta empresa: **{'Administrador (Aprueba borrados)' if es_admin else 'Usuario (Solicita borrados)'}**")
 
 st.sidebar.divider()
 if st.sidebar.button("📊 Tablero y Carga Rápida", use_container_width=True):
@@ -742,12 +766,14 @@ if st.sidebar.button("Cerrar Sesión", use_container_width=True):
     st.query_params.clear()
     st.rerun()
 
-# --- CARGA DE CATÁLOGOS DE LA EMPRESA ACTIVA ---
+# --- CARGA DE CATÁLOGOS Y MOVIMIENTOS DE LA EMPRESA ACTIVA ---
 conexion, tipo_bd = obtener_conexion()
 df_cuentas = leer_sql("SELECT * FROM cuentas_cajas WHERE id_empresa = ? AND activa = 1 ORDER BY id_cuenta", conexion, params=(id_empresa_activa,), tipo_bd=tipo_bd)
 df_centros = leer_sql("SELECT * FROM centros_costo WHERE id_empresa = ? AND activo = 1 ORDER BY id_centro", conexion, params=(id_empresa_activa,), tipo_bd=tipo_bd)
 df_categorias = leer_sql("SELECT * FROM categorias_gyc WHERE id_empresa = ? AND activa = 1 ORDER BY id_categoria", conexion, params=(id_empresa_activa,), tipo_bd=tipo_bd)
 df_terceros = leer_sql("SELECT * FROM terceros WHERE id_empresa = ? AND activo = 1 ORDER BY nombre_tercero", conexion, params=(id_empresa_activa,), tipo_bd=tipo_bd)
+
+# Movimientos activos (para tablero y libro general)
 df_movs = leer_sql(
     """
     SELECT m.*,
@@ -772,15 +798,55 @@ df_movs = leer_sql(
     params=(id_empresa_activa,),
     tipo_bd=tipo_bd
 )
+
+# Solicitudes de borrado pendientes (solo relevante para admin)
+df_pendientes_borrado = leer_sql(
+    """
+    SELECT m.*,
+           cat.nombre_categoria,
+           cc.nombre_centro,
+           u_carga.nombre_usuario AS usuario_carga,
+           u_borra.nombre_usuario AS usuario_solicita_borrado
+    FROM movimientos m
+    LEFT JOIN categorias_gyc cat ON m.id_categoria = cat.id_categoria
+    LEFT JOIN centros_costo cc ON m.id_centro = cc.id_centro
+    LEFT JOIN usuarios u_carga ON m.id_usuario_carga = u_carga.id_usuario
+    LEFT JOIN usuarios u_borra ON m.solicitado_borrado_por = u_borra.id_usuario
+    WHERE m.id_empresa = ? AND m.estado_registro = 'Pendiente_Borrado'
+    ORDER BY m.fecha_solicitud_borrado DESC, m.id_movimiento DESC
+    """,
+    conexion,
+    params=(id_empresa_activa,),
+    tipo_bd=tipo_bd
+)
+
+# Miembros de la empresa (para gestión de admin)
+df_miembros = leer_sql(
+    """
+    SELECT eu.id_relacion, eu.id_usuario, eu.rol, eu.estado,
+           u.nombre_usuario, u.nombre, u.apellido, u.email
+    FROM empresa_usuarios eu
+    INNER JOIN usuarios u ON eu.id_usuario = u.id_usuario
+    WHERE eu.id_empresa = ?
+    ORDER BY eu.id_relacion ASC
+    """,
+    conexion,
+    params=(id_empresa_activa,),
+    tipo_bd=tipo_bd
+)
 conexion.close()
 
 # --- BANNER DE EMPRESA ---
 cuit_txt = f" | CUIT: {fila_emp_act['cuit']}" if fila_emp_act["cuit"] else ""
 rubro_txt = f" | Rubro: {fila_emp_act['rubro']}" if fila_emp_act["rubro"] else ""
+aviso_borrados_banner = ""
+if es_admin and not df_pendientes_borrado.empty:
+    aviso_borrados_banner = f" | ⚠️ <b>{len(df_pendientes_borrado)} borrado(s) por aprobar</b>"
+
 st.markdown(
     f'<div class="banner-empresa">'
     f'<h3 style="margin:0; color:#6ee7b7;">🏢 {fila_emp_act["nombre_empresa"]}</h3>'
-    f'<p style="margin:4px 0 0 0; opacity:0.9;">Rol: <b>{fila_emp_act["rol"].upper()}</b>{cuit_txt}{rubro_txt}</p>'
+    f'<p style="margin:4px 0 0 0; opacity:0.9;">Rol: <b>{rol_actual.upper()}</b>{cuit_txt}{rubro_txt}{aviso_borrados_banner}</p>'
     f'</div>',
     unsafe_allow_html=True
 )
@@ -967,15 +1033,61 @@ if st.session_state["vista_actual"] == "tablero":
                 st.write(f"• **{nat or 'Sin definir'}**: ${val:,.2f} ({pct:.1f}%)")
 
 # ==============================================================================
-# VISTA 2: LIBRO DE MOVIMIENTOS Y VENCIMIENTOS
+# VISTA 2: LIBRO DE MOVIMIENTOS, APROBACIÓN DE BORRADOS Y VENCIMIENTOS
 # ==============================================================================
 elif st.session_state["vista_actual"] == "movimientos":
     st.subheader("📑 Libro de Movimientos")
 
+    # Panel exclusivo de ADMIN para habilitar o rechazar borrados solicitados por usuarios
+    if es_admin and not df_pendientes_borrado.empty:
+        with st.container(border=True):
+            st.markdown("### 🚨 Solicitudes de borrado pendientes de habilitación")
+            st.caption("Como administrador, decidí si se confirma el borrado definitivo o si el movimiento vuelve a estar activo.")
+            for _, pb in df_pendientes_borrado.iterrows():
+                id_pb = int(pb["id_movimiento"])
+                c_info, c_ok, c_no = st.columns([4, 1, 1])
+                with c_info:
+                    st.markdown(
+                        f'<div class="borrado-card">'
+                        f'<div><b>[{pb["tipo_movimiento"]}] {pb["descripcion"]}</b> — <span style="color:#fca5a5; font-weight:800;">${pb["monto_ars"]:,.2f}</span></div>'
+                        f'<div style="font-size:0.85rem; opacity:0.9; margin-top:4px;">'
+                        f'📅 Comp: {pb["fecha_comprobante"]} | Cargó: <b>{pb["usuario_carga"] or "-"}</b> | '
+                        f'Solicitó borrar: <b>{pb["usuario_solicita_borrado"] or "usuario"}</b>'
+                        f'</div></div>',
+                        unsafe_allow_html=True
+                    )
+                with c_ok:
+                    if st.button("🗑️ Habilitar borrado", key=f"aprobar_borrado_{id_pb}", type="primary", use_container_width=True):
+                        conexion, tipo_bd = obtener_conexion()
+                        cursor = conexion.cursor()
+                        ejecutar_sql(cursor, "UPDATE movimientos SET estado_registro = 'Anulado' WHERE id_movimiento = ?", (id_pb,), tipo_bd)
+                        conexion.commit()
+                        conexion.close()
+                        st.success("Borrado habilitado y aplicado.")
+                        st.rerun()
+                with c_no:
+                    if st.button("↩️ Rechazar", key=f"rechazar_borrado_{id_pb}", use_container_width=True):
+                        conexion, tipo_bd = obtener_conexion()
+                        cursor = conexion.cursor()
+                        ejecutar_sql(
+                            cursor,
+                            "UPDATE movimientos SET estado_registro = 'Activo', solicitado_borrado_por = NULL, fecha_solicitud_borrado = NULL WHERE id_movimiento = ?",
+                            (id_pb,),
+                            tipo_bd
+                        )
+                        conexion.commit()
+                        conexion.close()
+                        st.info("Solicitud rechazada: el movimiento sigue activo.")
+                        st.rerun()
+
     if df_movs.empty:
-        st.info("Todavía no hay movimientos cargados en esta empresa.")
+        st.info("Todavía no hay movimientos activos cargados en esta empresa.")
     else:
-        f1, f2, f3 = st.columns(3)
+        if es_admin:
+            f1, f2, f3, f4 = st.columns(4)
+        else:
+            f1, f2, f3 = st.columns(3)
+
         with f1:
             meses_f = ["Todos"] + sorted(df_movs["mes_computo"].dropna().unique().tolist(), reverse=True)
             sel_m = st.selectbox("Mes de cómputo", meses_f)
@@ -984,6 +1096,12 @@ elif st.session_state["vista_actual"] == "movimientos":
         with f3:
             sel_e = st.selectbox("Estado de pago", ["Todos", "Pagado", "Pendiente"])
 
+        sel_u = "Todos"
+        if es_admin:
+            with f4:
+                usuarios_lista = ["Todos"] + sorted(df_movs["usuario_carga"].dropna().unique().tolist())
+                sel_u = st.selectbox("Usuario que cargó", usuarios_lista)
+
         df_vista = df_movs.copy()
         if sel_m != "Todos":
             df_vista = df_vista[df_vista["mes_computo"] == sel_m]
@@ -991,6 +1109,8 @@ elif st.session_state["vista_actual"] == "movimientos":
             df_vista = df_vista[df_vista["tipo_movimiento"] == sel_t]
         if sel_e != "Todos":
             df_vista = df_vista[df_vista["estado_pago"] == sel_e]
+        if es_admin and sel_u != "Todos":
+            df_vista = df_vista[df_vista["usuario_carga"] == sel_u]
 
         for _, r in df_vista.iterrows():
             id_m = int(r["id_movimiento"])
@@ -1005,6 +1125,7 @@ elif st.session_state["vista_actual"] == "movimientos":
                 else f"Entra en: {r['cuenta_destino']}" if r["tipo_movimiento"] == "Ingreso"
                 else f"{r['cuenta_origen']} ➡️ {r['cuenta_destino']}"
             )
+            usr_info = f" | 👤 {r['usuario_carga']}" if r.get("usuario_carga") else ""
 
             col_c, col_b = st.columns([4, 1])
             with col_c:
@@ -1015,7 +1136,7 @@ elif st.session_state["vista_actual"] == "movimientos":
                     f'<div style="font-weight:800; color:#34d399;">${r["monto_ars"]:,.2f}</div>'
                     f'</div>'
                     f'<div style="font-size:0.85rem; opacity:0.85; margin-top:6px;">'
-                    f'📅 Comp: {r["fecha_comprobante"]} | Cómputo: {r["mes_computo"]} | 🏦 {cta_info} | Estado: <b>{r["estado_pago"]}</b>'
+                    f'📅 Comp: {r["fecha_comprobante"]} | Cómputo: {r["mes_computo"]} | 🏦 {cta_info} | Estado: <b>{r["estado_pago"]}</b>{usr_info}'
                     f'</div></div>',
                     unsafe_allow_html=True
                 )
@@ -1033,20 +1154,37 @@ elif st.session_state["vista_actual"] == "movimientos":
                         conexion.commit()
                         conexion.close()
                         st.rerun()
-                if st.button("🗑️ Anular", key=f"anular_{id_m}", use_container_width=True):
-                    conexion, tipo_bd = obtener_conexion()
-                    cursor = conexion.cursor()
-                    ejecutar_sql(cursor, "UPDATE movimientos SET estado_registro = 'Anulado' WHERE id_movimiento = ?", (id_m,), tipo_bd)
-                    conexion.commit()
-                    conexion.close()
-                    st.rerun()
+
+                if es_admin:
+                    if st.button("🗑️ Borrar", key=f"borrar_admin_{id_m}", use_container_width=True):
+                        conexion, tipo_bd = obtener_conexion()
+                        cursor = conexion.cursor()
+                        ejecutar_sql(cursor, "UPDATE movimientos SET estado_registro = 'Anulado' WHERE id_movimiento = ?", (id_m,), tipo_bd)
+                        conexion.commit()
+                        conexion.close()
+                        st.rerun()
+                else:
+                    if st.button("🔒 Solicitar borrar", key=f"sol_borrar_{id_m}", use_container_width=True):
+                        conexion, tipo_bd = obtener_conexion()
+                        cursor = conexion.cursor()
+                        ahora_str = datetime.utcnow().isoformat()
+                        ejecutar_sql(
+                            cursor,
+                            "UPDATE movimientos SET estado_registro = 'Pendiente_Borrado', solicitado_borrado_por = ?, fecha_solicitud_borrado = ? WHERE id_movimiento = ?",
+                            (id_usu_activo, ahora_str, id_m),
+                            tipo_bd
+                        )
+                        conexion.commit()
+                        conexion.close()
+                        st.warning("Solicitud enviada: un administrador debe habilitar el borrado.")
+                        st.rerun()
 
         out_xlsx = io.BytesIO()
         cols_export = [
             "fecha_comprobante", "mes_computo", "tipo_movimiento", "descripcion",
             "nombre_categoria", "naturaleza_costo", "nombre_centro", "cuenta_origen",
             "cuenta_destino", "nombre_tercero", "tipo_comprobante", "numero_comprobante",
-            "moneda", "monto_original", "cotizacion_dolar", "monto_ars", "estado_pago"
+            "moneda", "monto_original", "cotizacion_dolar", "monto_ars", "estado_pago", "usuario_carga"
         ]
         with pd.ExcelWriter(out_xlsx, engine="openpyxl") as writer:
             df_vista[cols_export].to_excel(writer, index=False, sheet_name="Movimientos_GyC")
@@ -1060,12 +1198,27 @@ elif st.session_state["vista_actual"] == "movimientos":
         )
 
 # ==============================================================================
-# VISTA 3: CONFIGURACIÓN DE CAJAS, CENTROS DE COSTO, CATEGORÍAS Y TERCEROS
+# VISTA 3: CONFIGURACIÓN DE CAJAS, CENTROS DE COSTO, CATEGORÍAS, TERCEROS Y EQUIPO
 # ==============================================================================
 elif st.session_state["vista_actual"] == "configuracion":
     st.subheader("⚙️ Estructura de la Empresa")
 
-    tab1, tab2, tab3, tab4 = st.tabs(["🏦 Cuentas y Cajas", "🏢 Centros de Costo", "🏷️ Categorías", "🤝 Proveedores y Clientes"])
+    if es_admin:
+        tab1, tab2, tab3, tab4, tab5 = st.tabs([
+            "🏦 Cuentas y Cajas",
+            "🏢 Centros de Costo",
+            "🏷️ Categorías",
+            "🤝 Proveedores y Clientes",
+            "👥 Usuarios y Empresas"
+        ])
+    else:
+        st.info("Como rol **Usuario**, podés agregar nuevas cajas, áreas, categorías y proveedores/clientes, pero la gestión de usuarios y nuevas empresas corresponde a un **Admin**.")
+        tab1, tab2, tab3, tab4 = st.tabs([
+            "🏦 Cuentas y Cajas",
+            "🏢 Centros de Costo",
+            "🏷️ Categorías",
+            "🤝 Proveedores y Clientes"
+        ])
 
     with tab1:
         st.dataframe(df_cuentas[["nombre_cuenta", "tipo_cuenta", "moneda", "saldo_inicial"]], use_container_width=True, hide_index=True)
@@ -1153,3 +1306,80 @@ elif st.session_state["vista_actual"] == "configuracion":
                     conexion.commit()
                     conexion.close()
                     st.rerun()
+
+    if es_admin:
+        with tab5:
+            st.markdown("### 👥 Miembros en esta empresa")
+            st.dataframe(
+                df_miembros[["nombre_usuario", "nombre", "apellido", "email", "rol", "estado"]],
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.markdown("#### ➕ Vincular usuario existente a esta empresa")
+            with st.form("form_vincular_usuario", clear_on_submit=True):
+                u_col1, u_col2 = st.columns([3, 1])
+                with u_col1:
+                    identificador_usr = st.text_input("Usuario o correo electrónico (ya registrado en GyC)")
+                with u_col2:
+                    rol_nuevo_miembro = st.selectbox("Rol en la empresa", ["usuario", "admin"])
+                btn_vinc = st.form_submit_button("Agregar a la empresa", type="primary", use_container_width=True)
+
+            if btn_vinc:
+                if not identificador_usr.strip():
+                    st.warning("Ingresá un nombre de usuario o correo.")
+                else:
+                    busq = identificador_usr.strip().lower()
+                    match_u = usuarios_df[
+                        (usuarios_df["nombre_usuario"].astype(str).str.strip().str.lower() == busq)
+                        | (usuarios_df["email"].astype(str).str.strip().str.lower() == busq)
+                    ]
+                    if match_u.empty:
+                        st.error("❌ No existe un usuario registrado con ese dato. Primero debe crear su cuenta en GyC.")
+                    else:
+                        id_u_target = int(match_u["id_usuario"].values[0])
+                        usr_target_nom = match_u["nombre_usuario"].values[0]
+                        conexion, tipo_bd = obtener_conexion()
+                        cursor = conexion.cursor()
+                        ejecutar_sql(
+                            cursor,
+                            "SELECT id_relacion FROM empresa_usuarios WHERE id_empresa = ? AND id_usuario = ?",
+                            (id_empresa_activa, id_u_target),
+                            tipo_bd
+                        )
+                        existe_rel = cursor.fetchone()
+                        if existe_rel:
+                            ejecutar_sql(
+                                cursor,
+                                "UPDATE empresa_usuarios SET rol = ?, estado = 'Activo' WHERE id_relacion = ?",
+                                (rol_nuevo_miembro, int(existe_rel[0])),
+                                tipo_bd
+                            )
+                        else:
+                            ejecutar_sql(
+                                cursor,
+                                "INSERT INTO empresa_usuarios (id_empresa, id_usuario, rol, estado) VALUES (?, ?, ?, 'Activo')",
+                                (id_empresa_activa, id_u_target, rol_nuevo_miembro),
+                                tipo_bd
+                            )
+                        conexion.commit()
+                        conexion.close()
+                        st.success(f"¡Usuario '{usr_target_nom}' configurado como '{rol_nuevo_miembro}' en {fila_emp_act['nombre_empresa']}!")
+                        st.rerun()
+
+            st.divider()
+            st.markdown("#### 🏢 Crear otra empresa adicional")
+            with st.form("form_nueva_empresa_extra", clear_on_submit=True):
+                e1, e2 = st.columns(2)
+                with e1:
+                    n_emp2 = st.text_input("Nombre de la nueva empresa")
+                    r_emp2 = st.text_input("Rubro")
+                with e2:
+                    c_emp2 = st.text_input("CUIT (opcional)")
+                    m_emp2 = st.selectbox("Moneda base", ["ARS", "USD"], key="moneda_emp_extra")
+                if st.form_submit_button("Crear nueva empresa", use_container_width=True):
+                    if n_emp2.strip():
+                        nueva_id = crear_empresa_con_plantilla(id_usu_activo, n_emp2, c_emp2, r_emp2, m_emp2)
+                        st.session_state["id_empresa_activa"] = nueva_id
+                        st.success(f"¡Empresa '{n_emp2.strip()}' creada!")
+                        st.rerun()
