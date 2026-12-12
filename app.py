@@ -641,7 +641,7 @@ def crear_empresa_con_plantilla(id_usuario: int, nombre_emp: str, cuit: str, rub
 st.markdown("""
     <style>
     .block-container {
-        padding-top: 1.6rem;
+        padding-top: 2.8rem;
         padding-bottom: 2rem;
         padding-left: 3rem;
         padding-right: 3rem;
@@ -665,16 +665,17 @@ st.markdown("""
         margin-top: 4px;
         margin-bottom: 22px;
     }
-    /* Título compacto luego de iniciar sesión */
+    /* Título compacto debajo del banner luego de iniciar sesión */
     .gyc-title-mini {
-        font-size: 1.15rem !important;
+        font-size: 1.05rem !important;
         font-weight: 800 !important;
         font-family: 'Inter', system-ui, -apple-system, sans-serif !important;
         background: linear-gradient(90deg, #10b981 0%, #34d399 50%, #38bdf8 100%);
         -webkit-background-clip: text;
         -webkit-text-fill-color: transparent;
-        letter-spacing: -0.4px !important;
-        margin-bottom: 6px !important;
+        letter-spacing: -0.3px !important;
+        margin-top: -12px !important;
+        margin-bottom: 18px !important;
         line-height: 1.2 !important;
     }
     /* Banner protagonista de la empresa */
@@ -797,8 +798,6 @@ esta_logueado = (usuario_activo is not None and not fila_usuario.empty)
 if not esta_logueado:
     st.markdown('<p class="gyc-title-hero">GyC - Gastos y Control</p>', unsafe_allow_html=True)
     st.markdown('<p class="gyc-subtitle-hero">Control financiero, cajas y distribución de capital para Empresas.</p>', unsafe_allow_html=True)
-else:
-    st.markdown('<p class="gyc-title-mini">📊 GyC - Gastos y Control</p>', unsafe_allow_html=True)
 
 # --- PANTALLA DE LOGIN / REGISTRO ---
 if not esta_logueado:
@@ -1117,7 +1116,8 @@ st.markdown(
     f'<div class="banner-empresa">'
     f'<h1 class="banner-empresa-nombre">🏢 {fila_emp_act["nombre_empresa"]}</h1>'
     f'<p class="banner-empresa-meta">Rol: <b>{rol_actual}</b>{cuit_txt}{aviso_borrados_banner}</p>'
-    f'</div>',
+    f'</div>'
+    f'<p class="gyc-title-mini">📊 GyC - Gastos y Control</p>',
     unsafe_allow_html=True
 )
 
