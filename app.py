@@ -2,6 +2,7 @@ import streamlit as st
 import sqlite3
 import pandas as pd
 import io
+import re
 import secrets
 import smtplib
 from email.mime.text import MIMEText
@@ -31,6 +32,9 @@ for clave, valor_def in [
 ]:
     if clave not in st.session_state:
         st.session_state[clave] = valor_def
+
+EMPRESA_PRUEBA_NOMBRE = "Insumos y limpieza srl"
+EMPRESA_PRUEBA_CUIT = "30-71894520-3"
 
 CLAVES_PROVISORIAS_FACILES = [
     "GyC1234",
@@ -66,6 +70,9 @@ CATEGORIAS_INICIALES_EMPRESA = [
     ("Marketing y Publicidad", "Egreso", "Variable"),
     ("Mantenimiento e Insumos", "Egreso", "Variable"),
 ]
+
+def normalizar_cuit(cuit_str: str) -> str:
+    return re.sub(r"\D", "", str(cuit_str or ""))
 
 # --- CAPA DE CONEXIÓN HÍBRIDA (NEON POSTGRESQL / SQLITE) ---
 def usar_postgres():
@@ -105,7 +112,30 @@ def leer_sql(sql, conexion, params=None, tipo_bd="sqlite"):
         return pd.read_sql_query(q, conexion, params=params)
     return pd.read_sql_query(q, conexion)
 
-# --- INICIALIZACIÓN DE ESQUEMA (RESPALDO AUTOMÁTICO) ---
+def sembrar_estructura_empresa(cursor, id_emp: int, tipo_bd: str):
+    for nom_cta, tipo_cta, mon_cta, saldo_ini in CUENTAS_INICIALES_EMPRESA:
+        ejecutar_sql(
+            cursor,
+            "INSERT INTO cuentas_cajas (id_empresa, nombre_cuenta, tipo_cuenta, moneda, saldo_inicial, activa) VALUES (?, ?, ?, ?, ?, 1)",
+            (id_emp, nom_cta, tipo_cta, mon_cta, saldo_ini),
+            tipo_bd
+        )
+    for nom_cc in CENTROS_INICIALES_EMPRESA:
+        ejecutar_sql(
+            cursor,
+            "INSERT INTO centros_costo (id_empresa, nombre_centro, activo) VALUES (?, ?, 1)",
+            (id_emp, nom_cc),
+            tipo_bd
+        )
+    for nom_cat, flujo, nat in CATEGORIAS_INICIALES_EMPRESA:
+        ejecutar_sql(
+            cursor,
+            "INSERT INTO categorias_gyc (id_empresa, nombre_categoria, tipo_flujo, naturaleza_costo, activa) VALUES (?, ?, ?, ?, 1)",
+            (id_emp, nom_cat, flujo, nat),
+            tipo_bd
+        )
+
+# --- INICIALIZACIÓN DE ESQUEMA Y EMPRESA DE PRUEBA ---
 def inicializar_bd():
     conexion, tipo_bd = obtener_conexion()
     cursor = conexion.cursor()
@@ -241,10 +271,63 @@ def inicializar_bd():
         if "fecha_solicitud_borrado" not in cols_mov:
             cursor.execute("ALTER TABLE movimientos ADD COLUMN fecha_solicitud_borrado TEXT")
 
+    # Garantizar que la empresa de prueba 'Insumos y limpieza srl' esté creada y habilitada
+    ejecutar_sql(
+        cursor,
+        "SELECT id_empresa FROM empresas WHERE LOWER(nombre_empresa) = LOWER(?)",
+        (EMPRESA_PRUEBA_NOMBRE,),
+        tipo_bd
+    )
+    existe_prueba = cursor.fetchone()
+    if not existe_prueba:
+        if tipo_bd == "postgres":
+            cursor.execute(
+                "INSERT INTO empresas (nombre_empresa, cuit, rubro, moneda_base, activa) VALUES (%s, %s, %s, 'ARS', 1) RETURNING id_empresa",
+                (EMPRESA_PRUEBA_NOMBRE, EMPRESA_PRUEBA_CUIT, "Insumos y Limpieza")
+            )
+            id_prueba = int(cursor.fetchone()[0])
+        else:
+            cursor.execute(
+                "INSERT INTO empresas (nombre_empresa, cuit, rubro, moneda_base, activa) VALUES (?, ?, ?, 'ARS', 1)",
+                (EMPRESA_PRUEBA_NOMBRE, EMPRESA_PRUEBA_CUIT, "Insumos y Limpieza")
+            )
+            id_prueba = int(cursor.lastrowid)
+        sembrar_estructura_empresa(cursor, id_prueba, tipo_bd)
+
     conexion.commit()
     conexion.close()
 
 inicializar_bd()
+
+# --- VALIDACIÓN DE EMPRESA HABILITADA AL REGISTRARSE ---
+def buscar_empresa_habilitada(nombre_emp_in: str, cuit_in: str):
+    nom_limpio = str(nombre_emp_in or "").strip().lower()
+    cuit_limpio = normalizar_cuit(cuit_in)
+
+    if not nom_limpio and not cuit_limpio:
+        return None, "Debés ingresar el Nombre de la empresa y/o el CUIT que adquirió el servicio."
+
+    conexion, tipo_bd = obtener_conexion()
+    df_emp_all = leer_sql("SELECT * FROM empresas WHERE activa = 1", conexion, tipo_bd=tipo_bd)
+    conexion.close()
+
+    if df_emp_all.empty:
+        return None, "No hay empresas habilitadas en el sistema."
+
+    coincidencias = df_emp_all.copy()
+    if nom_limpio:
+        coincidencias = coincidencias[
+            coincidencias["nombre_empresa"].astype(str).str.strip().str.lower() == nom_limpio
+        ]
+    if cuit_limpio:
+        coincidencias = coincidencias[
+            coincidencias["cuit"].apply(normalizar_cuit) == cuit_limpio
+        ]
+
+    if coincidencias.empty:
+        return None, "❌ La empresa o CUIT ingresado no coincide con ninguna empresa habilitada en GyC."
+
+    return coincidencias.iloc[0].to_dict(), None
 
 # --- GESTIÓN DE SESIONES ---
 def crear_sesion_token(nombre_usuario: str, dias: int = 90) -> str:
@@ -431,13 +514,13 @@ def crear_empresa_con_plantilla(id_usuario: int, nombre_emp: str, cuit: str, rub
             "INSERT INTO empresas (nombre_empresa, cuit, rubro, moneda_base, activa) VALUES (%s, %s, %s, %s, 1) RETURNING id_empresa",
             (nombre_emp.strip(), cuit.strip(), rubro.strip(), moneda_base)
         )
-        id_emp = cursor.fetchone()[0]
+        id_emp = int(cursor.fetchone()[0])
     else:
         cursor.execute(
             "INSERT INTO empresas (nombre_empresa, cuit, rubro, moneda_base, activa) VALUES (?, ?, ?, ?, 1)",
             (nombre_emp.strip(), cuit.strip(), rubro.strip(), moneda_base)
         )
-        id_emp = cursor.lastrowid
+        id_emp = int(cursor.lastrowid)
 
     ejecutar_sql(
         cursor,
@@ -446,33 +529,11 @@ def crear_empresa_con_plantilla(id_usuario: int, nombre_emp: str, cuit: str, rub
         tipo_bd
     )
 
-    for nom_cta, tipo_cta, mon_cta, saldo_ini in CUENTAS_INICIALES_EMPRESA:
-        ejecutar_sql(
-            cursor,
-            "INSERT INTO cuentas_cajas (id_empresa, nombre_cuenta, tipo_cuenta, moneda, saldo_inicial, activa) VALUES (?, ?, ?, ?, ?, 1)",
-            (id_emp, nom_cta, tipo_cta, mon_cta, saldo_ini),
-            tipo_bd
-        )
-
-    for nom_cc in CENTROS_INICIALES_EMPRESA:
-        ejecutar_sql(
-            cursor,
-            "INSERT INTO centros_costo (id_empresa, nombre_centro, activo) VALUES (?, ?, 1)",
-            (id_emp, nom_cc),
-            tipo_bd
-        )
-
-    for nom_cat, flujo, nat in CATEGORIAS_INICIALES_EMPRESA:
-        ejecutar_sql(
-            cursor,
-            "INSERT INTO categorias_gyc (id_empresa, nombre_categoria, tipo_flujo, naturaleza_costo, activa) VALUES (?, ?, ?, ?, 1)",
-            (id_emp, nom_cat, flujo, nat),
-            tipo_bd
-        )
+    sembrar_estructura_empresa(cursor, id_emp, tipo_bd)
 
     conexion.commit()
     conexion.close()
-    return int(id_emp)
+    return id_emp
 
 # --- ESTILOS ---
 st.markdown("""
@@ -619,40 +680,91 @@ if usuario_activo is None or fila_usuario.empty:
                     st.rerun()
             renderizar_bloque_recuperacion("pantalla")
         else:
+            st.info(f"🏢 Para registrarte debés ingresar el **Nombre** y/o **CUIT** de la empresa que adquirió el servicio (Prueba: **{EMPRESA_PRUEBA_NOMBRE}** | CUIT: **{EMPRESA_PRUEBA_CUIT}**).")
             with st.form("form_reg_gyc"):
-                r_nom = st.text_input("Nombre")
-                r_ape = st.text_input("Apellido")
-                r_usr = st.text_input("Nombre de usuario")
-                r_mail = st.text_input("Correo electrónico")
-                r_pwd = st.text_input("Contraseña", type="password")
-                r_conf = st.text_input("Confirmar contraseña", type="password")
-                btn_reg = st.form_submit_button("Crear Cuenta", type="primary", use_container_width=True)
+                col_e1, col_e2 = st.columns(2)
+                with col_e1:
+                    r_emp_nom = st.text_input("Nombre de la empresa *", placeholder="Ej. Insumos y limpieza srl")
+                with col_e2:
+                    r_emp_cuit = st.text_input("CUIT de la empresa (opcional si ponés nombre)", placeholder="Ej. 30-71894520-3")
+
+                st.divider()
+                col_u1, col_u2 = st.columns(2)
+                with col_u1:
+                    r_nom = st.text_input("Nombre *")
+                    r_usr = st.text_input("Nombre de usuario *")
+                    r_pwd = st.text_input("Contraseña *", type="password")
+                with col_u2:
+                    r_ape = st.text_input("Apellido *")
+                    r_mail = st.text_input("Correo electrónico *")
+                    r_conf = st.text_input("Confirmar contraseña *", type="password")
+
+                btn_reg = st.form_submit_button("Validar Empresa y Crear Cuenta", type="primary", use_container_width=True)
+
             if btn_reg:
                 if not r_nom.strip() or not r_ape.strip() or not r_usr.strip() or not r_mail.strip() or not r_pwd.strip():
-                    st.error("⚠️ Completá todos los campos.")
+                    st.error("⚠️ Completá todos los datos personales obligatorios (*).")
+                elif not r_emp_nom.strip() and not r_emp_cuit.strip():
+                    st.error("⚠️ Debés ingresar el Nombre y/o CUIT de la empresa que adquirió el servicio.")
                 elif r_pwd != r_conf:
                     st.error("❌ Las contraseñas no coinciden.")
                 else:
-                    conexion, tipo_bd = obtener_conexion()
-                    cursor = conexion.cursor()
-                    ejecutar_sql(cursor, "SELECT COUNT(*) FROM usuarios WHERE LOWER(nombre_usuario) = LOWER(?) OR LOWER(email) = LOWER(?)", (r_usr.strip(), r_mail.strip()), tipo_bd)
-                    if cursor.fetchone()[0] > 0:
-                        st.error("❌ Ese usuario o correo ya existe.")
-                        conexion.close()
+                    empresa_valida, error_emp = buscar_empresa_habilitada(r_emp_nom, r_emp_cuit)
+                    if error_emp:
+                        st.error(error_emp)
                     else:
+                        conexion, tipo_bd = obtener_conexion()
+                        cursor = conexion.cursor()
                         ejecutar_sql(
                             cursor,
-                            "INSERT INTO usuarios (nombre_usuario, password, nombre, apellido, email, debe_cambiar_password) VALUES (?, ?, ?, ?, ?, 0)",
-                            (r_usr.strip(), r_pwd.strip(), r_nom.strip(), r_ape.strip(), r_mail.strip()),
+                            "SELECT COUNT(*) FROM usuarios WHERE LOWER(nombre_usuario) = LOWER(?) OR LOWER(email) = LOWER(?)",
+                            (r_usr.strip(), r_mail.strip()),
                             tipo_bd
                         )
-                        conexion.commit()
-                        conexion.close()
-                        tok = crear_sesion_token(r_usr.strip())
-                        st.session_state["usuario_autenticado"] = r_usr.strip()
-                        st.session_state["token_sesion"] = tok
-                        st.query_params["session"] = tok
-                        st.rerun()
+                        if cursor.fetchone()[0] > 0:
+                            st.error("❌ Ese usuario o correo ya existe.")
+                            conexion.close()
+                        else:
+                            if tipo_bd == "postgres":
+                                cursor.execute(
+                                    "INSERT INTO usuarios (nombre_usuario, password, nombre, apellido, email, debe_cambiar_password) VALUES (%s, %s, %s, %s, %s, 0) RETURNING id_usuario",
+                                    (r_usr.strip(), r_pwd.strip(), r_nom.strip(), r_ape.strip(), r_mail.strip())
+                                )
+                                nuevo_id_usr = int(cursor.fetchone()[0])
+                            else:
+                                cursor.execute(
+                                    "INSERT INTO usuarios (nombre_usuario, password, nombre, apellido, email, debe_cambiar_password) VALUES (?, ?, ?, ?, ?, 0)",
+                                    (r_usr.strip(), r_pwd.strip(), r_nom.strip(), r_ape.strip(), r_mail.strip())
+                                )
+                                nuevo_id_usr = int(cursor.lastrowid)
+
+                            id_emp_encontrada = int(empresa_valida["id_empresa"])
+                            # Si la empresa aún no tiene integrantes, el primero entra como admin; los siguientes como usuario
+                            ejecutar_sql(
+                                cursor,
+                                "SELECT COUNT(*) FROM empresa_usuarios WHERE id_empresa = ? AND estado = 'Activo'",
+                                (id_emp_encontrada,),
+                                tipo_bd
+                            )
+                            cant_miembros = int(cursor.fetchone()[0])
+                            rol_asignado = "admin" if cant_miembros == 0 else "usuario"
+
+                            ejecutar_sql(
+                                cursor,
+                                "INSERT INTO empresa_usuarios (id_empresa, id_usuario, rol, estado) VALUES (?, ?, ?, 'Activo')",
+                                (id_emp_encontrada, nuevo_id_usr, rol_asignado),
+                                tipo_bd
+                            )
+
+                            conexion.commit()
+                            conexion.close()
+
+                            tok = crear_sesion_token(r_usr.strip())
+                            st.session_state["usuario_autenticado"] = r_usr.strip()
+                            st.session_state["token_sesion"] = tok
+                            st.session_state["id_empresa_activa"] = id_emp_encontrada
+                            st.query_params["session"] = tok
+                            st.rerun()
     st.stop()
 
 if usuario_debe_cambiar_password(usuario_activo):
@@ -692,28 +804,38 @@ df_empresas = leer_sql(
 )
 conexion.close()
 
-# --- ONBOARDING: SI NO TIENE EMPRESA TODAVÍA ---
+# --- SI UN USUARIO VIEJO NO TENÍA EMPRESA VINCULADA, PIDE VINCULARSE A UNA HABILITADA ---
 if df_empresas.empty:
     with st.container(border=True):
-        st.subheader("🏢 Configurá tu primera empresa en GyC")
-        st.write("Al crearla, se generan automáticamente las cajas principales, centros de costo y categorías base (editables luego).")
-        with st.form("form_primera_empresa"):
+        st.subheader("🏢 Vinculá tu cuenta a la empresa que adquirió el servicio")
+        st.info(f"Empresa de prueba habilitada: **{EMPRESA_PRUEBA_NOMBRE}** (CUIT: **{EMPRESA_PRUEBA_CUIT}**)")
+        with st.form("form_vincular_empresa_existente"):
             c1, c2 = st.columns(2)
             with c1:
-                emp_nombre = st.text_input("Nombre / Razón Social de la Empresa", placeholder="Ej. Distribuidora Oeste SRL")
-                emp_rubro = st.text_input("Rubro / Actividad", placeholder="Ej. Comercio, Servicios, Taller...")
+                v_emp_nom = st.text_input("Nombre de la empresa", placeholder="Insumos y limpieza srl")
             with c2:
-                emp_cuit = st.text_input("CUIT (opcional)", placeholder="Ej. 30-71234567-8")
-                emp_moneda = st.selectbox("Moneda base de reportes", ["ARS", "USD"])
-            btn_crear_emp = st.form_submit_button("Crear Empresa y Comenzar", type="primary", use_container_width=True)
+                v_emp_cuit = st.text_input("CUIT (opcional si ponés nombre)", placeholder="30-71894520-3")
+            btn_vinc_emp = st.form_submit_button("Ingresar a la empresa", type="primary", use_container_width=True)
 
-        if btn_crear_emp:
-            if not emp_nombre.strip():
-                st.error("⚠️ Ingresá el nombre de la empresa.")
+        if btn_vinc_emp:
+            emp_ok, err_v = buscar_empresa_habilitada(v_emp_nom, v_emp_cuit)
+            if err_v:
+                st.error(err_v)
             else:
-                nueva_id = crear_empresa_con_plantilla(id_usu_activo, emp_nombre, emp_cuit, emp_rubro, emp_moneda)
-                st.session_state["id_empresa_activa"] = nueva_id
-                st.success(f"¡Empresa '{emp_nombre.strip()}' creada con éxito!")
+                id_emp_v = int(emp_ok["id_empresa"])
+                conexion, tipo_bd = obtener_conexion()
+                cursor = conexion.cursor()
+                ejecutar_sql(cursor, "SELECT COUNT(*) FROM empresa_usuarios WHERE id_empresa = ? AND estado = 'Activo'", (id_emp_v,), tipo_bd)
+                rol_v = "admin" if int(cursor.fetchone()[0]) == 0 else "usuario"
+                ejecutar_sql(
+                    cursor,
+                    "INSERT INTO empresa_usuarios (id_empresa, id_usuario, rol, estado) VALUES (?, ?, ?, 'Activo')",
+                    (id_emp_v, id_usu_activo, rol_v),
+                    tipo_bd
+                )
+                conexion.commit()
+                conexion.close()
+                st.session_state["id_empresa_activa"] = id_emp_v
                 st.rerun()
     st.stop()
 
@@ -773,7 +895,6 @@ df_centros = leer_sql("SELECT * FROM centros_costo WHERE id_empresa = ? AND acti
 df_categorias = leer_sql("SELECT * FROM categorias_gyc WHERE id_empresa = ? AND activa = 1 ORDER BY id_categoria", conexion, params=(id_empresa_activa,), tipo_bd=tipo_bd)
 df_terceros = leer_sql("SELECT * FROM terceros WHERE id_empresa = ? AND activo = 1 ORDER BY nombre_tercero", conexion, params=(id_empresa_activa,), tipo_bd=tipo_bd)
 
-# Movimientos activos (para tablero y libro general)
 df_movs = leer_sql(
     """
     SELECT m.*,
@@ -799,7 +920,6 @@ df_movs = leer_sql(
     tipo_bd=tipo_bd
 )
 
-# Solicitudes de borrado pendientes (solo relevante para admin)
 df_pendientes_borrado = leer_sql(
     """
     SELECT m.*,
@@ -820,7 +940,6 @@ df_pendientes_borrado = leer_sql(
     tipo_bd=tipo_bd
 )
 
-# Miembros de la empresa (para gestión de admin)
 df_miembros = leer_sql(
     """
     SELECT eu.id_relacion, eu.id_usuario, eu.rol, eu.estado,
@@ -985,7 +1104,6 @@ if st.session_state["vista_actual"] == "tablero":
 
     st.divider()
 
-    # --- DISTRIBUCIÓN DEL DINERO: SALDOS POR CAJA Y DISTRIBUCIÓN DEL GASTO ---
     col_izq, col_der = st.columns(2)
 
     with col_izq:
@@ -1038,7 +1156,6 @@ if st.session_state["vista_actual"] == "tablero":
 elif st.session_state["vista_actual"] == "movimientos":
     st.subheader("📑 Libro de Movimientos")
 
-    # Panel exclusivo de ADMIN para habilitar o rechazar borrados solicitados por usuarios
     if es_admin and not df_pendientes_borrado.empty:
         with st.container(border=True):
             st.markdown("### 🚨 Solicitudes de borrado pendientes de habilitación")
@@ -1316,14 +1433,14 @@ elif st.session_state["vista_actual"] == "configuracion":
                 hide_index=True
             )
 
-            st.markdown("#### ➕ Vincular usuario existente a esta empresa")
+            st.markdown("#### ➕ Vincular o cambiar rol de usuario en esta empresa")
             with st.form("form_vincular_usuario", clear_on_submit=True):
                 u_col1, u_col2 = st.columns([3, 1])
                 with u_col1:
                     identificador_usr = st.text_input("Usuario o correo electrónico (ya registrado en GyC)")
                 with u_col2:
                     rol_nuevo_miembro = st.selectbox("Rol en la empresa", ["usuario", "admin"])
-                btn_vinc = st.form_submit_button("Agregar a la empresa", type="primary", use_container_width=True)
+                btn_vinc = st.form_submit_button("Guardar miembro / rol", type="primary", use_container_width=True)
 
             if btn_vinc:
                 if not identificador_usr.strip():
@@ -1368,18 +1485,18 @@ elif st.session_state["vista_actual"] == "configuracion":
                         st.rerun()
 
             st.divider()
-            st.markdown("#### 🏢 Crear otra empresa adicional")
+            st.markdown("#### 🏢 Habilitar otra empresa cliente adicional")
             with st.form("form_nueva_empresa_extra", clear_on_submit=True):
                 e1, e2 = st.columns(2)
                 with e1:
-                    n_emp2 = st.text_input("Nombre de la nueva empresa")
+                    n_emp2 = st.text_input("Nombre de la empresa")
                     r_emp2 = st.text_input("Rubro")
                 with e2:
-                    c_emp2 = st.text_input("CUIT (opcional)")
+                    c_emp2 = st.text_input("CUIT")
                     m_emp2 = st.selectbox("Moneda base", ["ARS", "USD"], key="moneda_emp_extra")
-                if st.form_submit_button("Crear nueva empresa", use_container_width=True):
+                if st.form_submit_button("Crear y habilitar empresa", use_container_width=True):
                     if n_emp2.strip():
                         nueva_id = crear_empresa_con_plantilla(id_usu_activo, n_emp2, c_emp2, r_emp2, m_emp2)
                         st.session_state["id_empresa_activa"] = nueva_id
-                        st.success(f"¡Empresa '{n_emp2.strip()}' creada!")
+                        st.success(f"¡Empresa '{n_emp2.strip()}' habilitada!")
                         st.rerun()
