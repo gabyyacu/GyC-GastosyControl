@@ -29,12 +29,54 @@ for clave, valor_def in [
     ("token_sesion", None),
     ("vista_actual", "tablero"),
     ("id_empresa_activa", None),
+    ("mov_a_solicitar_borrado", None),
 ]:
     if clave not in st.session_state:
         st.session_state[clave] = valor_def
 
 EMPRESA_PRUEBA_NOMBRE = "Insumos y limpieza srl"
 EMPRESA_PRUEBA_CUIT = "30-71894520-3"
+
+ROLES_EMPRESA = [
+    "Ventas",
+    "Compras",
+    "Legales",
+    "Personas",
+    "Depósito",
+    "Administrador ventas",
+    "Administrador compras",
+    "Administrador general",
+    "Administrador legales",
+    "CEO",
+]
+
+ROLES_ADMIN = {
+    "Administrador ventas",
+    "Administrador compras",
+    "Administrador general",
+    "Administrador legales",
+    "CEO",
+}
+
+# Mapeo de qué rol operativo corresponde a qué rol administrador específico
+MAPA_ADMIN_POR_ROL = {
+    "Ventas": ["Administrador ventas"],
+    "Compras": ["Administrador compras"],
+    "Legales": ["Administrador legales"],
+    "Personas": ["Administrador general", "CEO"],
+    "Depósito": ["Administrador general", "CEO"],
+}
+
+def es_rol_admin(rol: str) -> bool:
+    r = str(rol or "").strip()
+    return r in ROLES_ADMIN or r.lower() == "admin"
+
+def roles_aprobadores_para(rol_solicitante: str) -> list:
+    r = str(rol_solicitante or "").strip()
+    especificos = MAPA_ADMIN_POR_ROL.get(r, [])
+    # Siempre incluimos Administrador general y CEO como supervisores globales
+    combinados = list(dict.fromkeys(especificos + ["Administrador general", "CEO", "admin"]))
+    return combinados
 
 CLAVES_PROVISORIAS_FACILES = [
     "GyC1234",
@@ -180,7 +222,7 @@ def inicializar_bd():
             id_relacion {pk},
             id_empresa INTEGER NOT NULL REFERENCES empresas(id_empresa) ON DELETE CASCADE,
             id_usuario INTEGER NOT NULL REFERENCES usuarios(id_usuario) ON DELETE CASCADE,
-            rol TEXT NOT NULL DEFAULT 'admin',
+            rol TEXT NOT NULL DEFAULT 'Ventas',
             estado TEXT NOT NULL DEFAULT 'Activo',
             UNIQUE(id_empresa, id_usuario)
         )
@@ -256,6 +298,7 @@ def inicializar_bd():
             id_usuario_carga INTEGER REFERENCES usuarios(id_usuario),
             solicitado_borrado_por INTEGER REFERENCES usuarios(id_usuario),
             fecha_solicitud_borrado TIMESTAMP,
+            motivo_solicitud_borrado TEXT,
             estado_registro TEXT NOT NULL DEFAULT 'Activo',
             creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -264,14 +307,16 @@ def inicializar_bd():
     if tipo_bd == "postgres":
         cursor.execute("ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS solicitado_borrado_por INTEGER REFERENCES usuarios(id_usuario)")
         cursor.execute("ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS fecha_solicitud_borrado TIMESTAMP")
+        cursor.execute("ALTER TABLE movimientos ADD COLUMN IF NOT EXISTS motivo_solicitud_borrado TEXT")
     else:
         cols_mov = [c[1] for c in cursor.execute("PRAGMA table_info(movimientos)").fetchall()]
         if "solicitado_borrado_por" not in cols_mov:
             cursor.execute("ALTER TABLE movimientos ADD COLUMN solicitado_borrado_por INTEGER")
         if "fecha_solicitud_borrado" not in cols_mov:
             cursor.execute("ALTER TABLE movimientos ADD COLUMN fecha_solicitud_borrado TEXT")
+        if "motivo_solicitud_borrado" not in cols_mov:
+            cursor.execute("ALTER TABLE movimientos ADD COLUMN motivo_solicitud_borrado TEXT")
 
-    # Garantizar que la empresa de prueba 'Insumos y limpieza srl' esté creada y habilitada
     ejecutar_sql(
         cursor,
         "SELECT id_empresa FROM empresas WHERE LOWER(nombre_empresa) = LOWER(?)",
@@ -373,7 +418,7 @@ def borrar_sesion_token(token: str):
     conexion.commit()
     conexion.close()
 
-# --- RECUPERACIÓN DE CUENTA CON CLAVE PROVISORIA ---
+# --- ENVÍO DE CORREOS ---
 def enviar_correo_simple(destinatario: str, asunto: str, cuerpo_texto: str):
     smtp_cfg = st.secrets.get("email", {})
     smtp_server = smtp_cfg.get("smtp_server", "smtp.gmail.com")
@@ -399,6 +444,63 @@ def enviar_correo_simple(destinatario: str, asunto: str, cuerpo_texto: str):
         return True, "Enviado con éxito"
     except Exception as e:
         return False, str(e)
+
+def notificar_admins_solicitud_borrado(
+    nombre_empresa: str,
+    df_miembros: pd.DataFrame,
+    usuario_solicita: str,
+    rol_solicita: str,
+    mov_fila: pd.Series,
+    motivo: str
+):
+    roles_especificos = MAPA_ADMIN_POR_ROL.get(rol_solicita, [])
+    destinatarios_df = pd.DataFrame()
+
+    # 1. Buscar administradores específicos del área (ej. Administrador ventas para Ventas)
+    if roles_especificos and not df_miembros.empty:
+        destinatarios_df = df_miembros[
+            (df_miembros["estado"] == "Activo") & (df_miembros["rol"].isin(roles_especificos))
+        ]
+
+    # 2. Si no hay admin específico cargado para esa área, notificar a Administrador general / CEO
+    if destinatarios_df.empty and not df_miembros.empty:
+        destinatarios_df = df_miembros[
+            (df_miembros["estado"] == "Activo") & (df_miembros["rol"].isin(["Administrador general", "CEO", "admin"]))
+        ]
+
+    # 3. Como último respaldo, cualquier admin activo de la empresa
+    if destinatarios_df.empty and not df_miembros.empty:
+        destinatarios_df = df_miembros[
+            (df_miembros["estado"] == "Activo") & (df_miembros["rol"].apply(es_rol_admin))
+        ]
+
+    if destinatarios_df.empty:
+        return 0, []
+
+    asunto = f"🚨 Solicitud de borrado en {nombre_empresa} - {mov_fila['descripcion']}"
+    cuerpo = (
+        f"Hola,\n\n"
+        f"Se registró una solicitud de borrado de movimiento en '{nombre_empresa}' que requiere habilitación de un administrador:\n\n"
+        f"- Solicitado por: {usuario_solicita} (Rol: {rol_solicita})\n"
+        f"- Tipo de movimiento: {mov_fila['tipo_movimiento']}\n"
+        f"- Concepto: {mov_fila['descripcion']}\n"
+        f"- Monto: ${float(mov_fila['monto_ars']):,.2f} ARS\n"
+        f"- Fecha comprobante: {mov_fila['fecha_comprobante']}\n"
+        f"- Motivo del pedido: {motivo}\n\n"
+        f"Ingresá a GyC - Gastos y Control -> Libro de Movimientos para habilitar o rechazar este borrado.\n\n"
+        f"Saludos,\n"
+        f"GyC - Gastos y Control"
+    )
+
+    enviados = []
+    for _, adm in destinatarios_df.iterrows():
+        mail_adm = str(adm.get("email") or "").strip()
+        if mail_adm and "@" in mail_adm:
+            ok, _ = enviar_correo_simple(mail_adm, asunto, cuerpo)
+            if ok:
+                enviados.append(f"{adm['nombre_usuario']} ({adm['rol']})")
+
+    return len(enviados), enviados
 
 def asignar_clave_provisoria_facil(nombre_usuario: str) -> str:
     clave_facil = secrets.choice(CLAVES_PROVISORIAS_FACILES)
@@ -524,7 +626,7 @@ def crear_empresa_con_plantilla(id_usuario: int, nombre_emp: str, cuit: str, rub
 
     ejecutar_sql(
         cursor,
-        "INSERT INTO empresa_usuarios (id_empresa, id_usuario, rol, estado) VALUES (?, ?, 'admin', 'Activo')",
+        "INSERT INTO empresa_usuarios (id_empresa, id_usuario, rol, estado) VALUES (?, ?, 'Administrador general', 'Activo')",
         (id_emp, int(id_usuario)),
         tipo_bd
     )
@@ -539,12 +641,13 @@ def crear_empresa_con_plantilla(id_usuario: int, nombre_emp: str, cuit: str, rub
 st.markdown("""
     <style>
     .block-container {
-        padding-top: 2rem;
+        padding-top: 1.6rem;
         padding-bottom: 2rem;
         padding-left: 3rem;
         padding-right: 3rem;
     }
-    .gyc-title {
+    /* Título grande antes de iniciar sesión */
+    .gyc-title-hero {
         font-size: 4.2rem !important;
         font-weight: 900 !important;
         font-family: 'Inter', system-ui, -apple-system, sans-serif !important;
@@ -555,20 +658,47 @@ st.markdown("""
         margin-bottom: 0px !important;
         line-height: 1.1 !important;
     }
-    .gyc-subtitle {
+    .gyc-subtitle-hero {
         color: #a7f3d0;
         font-size: 1.15rem;
         font-weight: 500;
         margin-top: 4px;
         margin-bottom: 22px;
     }
+    /* Título compacto luego de iniciar sesión */
+    .gyc-title-mini {
+        font-size: 1.15rem !important;
+        font-weight: 800 !important;
+        font-family: 'Inter', system-ui, -apple-system, sans-serif !important;
+        background: linear-gradient(90deg, #10b981 0%, #34d399 50%, #38bdf8 100%);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+        letter-spacing: -0.4px !important;
+        margin-bottom: 6px !important;
+        line-height: 1.2 !important;
+    }
+    /* Banner protagonista de la empresa */
     .banner-empresa {
         background: linear-gradient(135deg, #022c22 0%, #064e3b 55%, #083344 100%);
-        padding: 20px 26px;
-        border-radius: 16px;
-        border: 1px solid #34d399;
+        padding: 28px 32px;
+        border-radius: 18px;
+        border: 2px solid #34d399;
+        box-shadow: 0 10px 28px rgba(6, 78, 59, 0.35);
         color: #ecfdf5;
-        margin-bottom: 20px;
+        margin-bottom: 24px;
+    }
+    .banner-empresa-nombre {
+        margin: 0 !important;
+        font-size: 2.55rem !important;
+        font-weight: 900 !important;
+        color: #6ee7b7 !important;
+        letter-spacing: -1px !important;
+        line-height: 1.15 !important;
+    }
+    .banner-empresa-meta {
+        margin: 8px 0 0 0 !important;
+        font-size: 1.05rem !important;
+        opacity: 0.95;
     }
     .caja-card {
         background: rgba(6, 78, 59, 0.28);
@@ -600,28 +730,37 @@ st.markdown("""
 
     @media (max-width: 768px) {
         .block-container {
-            padding-top: 1.2rem !important;
+            padding-top: 1.1rem !important;
             padding-bottom: 2rem !important;
             padding-left: 0.9rem !important;
             padding-right: 0.9rem !important;
         }
-        .gyc-title {
+        .gyc-title-hero {
             font-size: 2.15rem !important;
             margin-top: 2.2rem !important;
             margin-left: 2.2rem !important;
             letter-spacing: -1.2px !important;
         }
-        .gyc-subtitle {
+        .gyc-subtitle-hero {
             font-size: 0.98rem !important;
             margin-left: 2.2rem !important;
             margin-bottom: 16px !important;
         }
+        .gyc-title-mini {
+            font-size: 0.98rem !important;
+            margin-top: 2.1rem !important;
+            margin-left: 2.4rem !important;
+            margin-bottom: 8px !important;
+        }
         .banner-empresa {
-            padding: 15px 16px !important;
+            padding: 18px 18px !important;
             margin-bottom: 16px !important;
         }
-        .banner-empresa h3 {
-            font-size: 1.25rem !important;
+        .banner-empresa-nombre {
+            font-size: 1.7rem !important;
+        }
+        .banner-empresa-meta {
+            font-size: 0.92rem !important;
         }
         .stTextInput label, .stSelectbox label, .stDateInput label, .stNumberInput label, .stRadio label {
             font-size: 1.05rem !important;
@@ -641,10 +780,6 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# --- ENCABEZADO ---
-st.markdown('<p class="gyc-title">GyC - Gastos y Control</p>', unsafe_allow_html=True)
-st.markdown('<p class="gyc-subtitle">Control financiero, cajas y distribución de capital para Empresas.</p>', unsafe_allow_html=True)
-
 conexion, tipo_bd = obtener_conexion()
 usuarios_df = leer_sql("SELECT * FROM usuarios", conexion, tipo_bd=tipo_bd)
 conexion.close()
@@ -656,8 +791,17 @@ fila_usuario = (
     else pd.DataFrame()
 )
 
+esta_logueado = (usuario_activo is not None and not fila_usuario.empty)
+
+# --- ENCABEZADO DINÁMICO (GRANDE ANTES DE LOGIN, PEQUEÑO DESPUÉS DE LOGIN) ---
+if not esta_logueado:
+    st.markdown('<p class="gyc-title-hero">GyC - Gastos y Control</p>', unsafe_allow_html=True)
+    st.markdown('<p class="gyc-subtitle-hero">Control financiero, cajas y distribución de capital para Empresas.</p>', unsafe_allow_html=True)
+else:
+    st.markdown('<p class="gyc-title-mini">📊 GyC - Gastos y Control</p>', unsafe_allow_html=True)
+
 # --- PANTALLA DE LOGIN / REGISTRO ---
-if usuario_activo is None or fila_usuario.empty:
+if not esta_logueado:
     with st.container(border=True):
         modo = st.radio("Acceso a GyC:", ["Iniciar Sesión", "Crear Cuenta"], horizontal=True)
         if modo == "Iniciar Sesión":
@@ -682,11 +826,13 @@ if usuario_activo is None or fila_usuario.empty:
         else:
             st.info(f"🏢 Para registrarte debés ingresar el **Nombre** y/o **CUIT** de la empresa que adquirió el servicio (Prueba: **{EMPRESA_PRUEBA_NOMBRE}** | CUIT: **{EMPRESA_PRUEBA_CUIT}**).")
             with st.form("form_reg_gyc"):
-                col_e1, col_e2 = st.columns(2)
+                col_e1, col_e2, col_e3 = st.columns([2, 2, 2])
                 with col_e1:
                     r_emp_nom = st.text_input("Nombre de la empresa *", placeholder="Ej. Insumos y limpieza srl")
                 with col_e2:
                     r_emp_cuit = st.text_input("CUIT de la empresa (opcional si ponés nombre)", placeholder="Ej. 30-71894520-3")
+                with col_e3:
+                    r_rol_emp = st.selectbox("Rol en la empresa *", ROLES_EMPRESA)
 
                 st.divider()
                 col_u1, col_u2 = st.columns(2)
@@ -739,20 +885,10 @@ if usuario_activo is None or fila_usuario.empty:
                                 nuevo_id_usr = int(cursor.lastrowid)
 
                             id_emp_encontrada = int(empresa_valida["id_empresa"])
-                            # Si la empresa aún no tiene integrantes, el primero entra como admin; los siguientes como usuario
-                            ejecutar_sql(
-                                cursor,
-                                "SELECT COUNT(*) FROM empresa_usuarios WHERE id_empresa = ? AND estado = 'Activo'",
-                                (id_emp_encontrada,),
-                                tipo_bd
-                            )
-                            cant_miembros = int(cursor.fetchone()[0])
-                            rol_asignado = "admin" if cant_miembros == 0 else "usuario"
-
                             ejecutar_sql(
                                 cursor,
                                 "INSERT INTO empresa_usuarios (id_empresa, id_usuario, rol, estado) VALUES (?, ?, ?, 'Activo')",
-                                (id_emp_encontrada, nuevo_id_usr, rol_asignado),
+                                (id_emp_encontrada, nuevo_id_usr, r_rol_emp),
                                 tipo_bd
                             )
 
@@ -804,17 +940,19 @@ df_empresas = leer_sql(
 )
 conexion.close()
 
-# --- SI UN USUARIO VIEJO NO TENÍA EMPRESA VINCULADA, PIDE VINCULARSE A UNA HABILITADA ---
+# --- SI UN USUARIO VIEJO NO TENÍA EMPRESA VINCULADA ---
 if df_empresas.empty:
     with st.container(border=True):
         st.subheader("🏢 Vinculá tu cuenta a la empresa que adquirió el servicio")
         st.info(f"Empresa de prueba habilitada: **{EMPRESA_PRUEBA_NOMBRE}** (CUIT: **{EMPRESA_PRUEBA_CUIT}**)")
         with st.form("form_vincular_empresa_existente"):
-            c1, c2 = st.columns(2)
+            c1, c2, c3 = st.columns(3)
             with c1:
                 v_emp_nom = st.text_input("Nombre de la empresa", placeholder="Insumos y limpieza srl")
             with c2:
                 v_emp_cuit = st.text_input("CUIT (opcional si ponés nombre)", placeholder="30-71894520-3")
+            with c3:
+                v_rol_emp = st.selectbox("Rol en la empresa", ROLES_EMPRESA)
             btn_vinc_emp = st.form_submit_button("Ingresar a la empresa", type="primary", use_container_width=True)
 
         if btn_vinc_emp:
@@ -825,12 +963,10 @@ if df_empresas.empty:
                 id_emp_v = int(emp_ok["id_empresa"])
                 conexion, tipo_bd = obtener_conexion()
                 cursor = conexion.cursor()
-                ejecutar_sql(cursor, "SELECT COUNT(*) FROM empresa_usuarios WHERE id_empresa = ? AND estado = 'Activo'", (id_emp_v,), tipo_bd)
-                rol_v = "admin" if int(cursor.fetchone()[0]) == 0 else "usuario"
                 ejecutar_sql(
                     cursor,
                     "INSERT INTO empresa_usuarios (id_empresa, id_usuario, rol, estado) VALUES (?, ?, ?, 'Activo')",
-                    (id_emp_v, id_usu_activo, rol_v),
+                    (id_emp_v, id_usu_activo, v_rol_emp),
                     tipo_bd
                 )
                 conexion.commit()
@@ -839,7 +975,6 @@ if df_empresas.empty:
                 st.rerun()
     st.stop()
 
-# Selección de empresa activa
 ids_emp_disp = [int(x) for x in df_empresas["id_empresa"].tolist()]
 if st.session_state["id_empresa_activa"] not in ids_emp_disp:
     st.session_state["id_empresa_activa"] = ids_emp_disp[0]
@@ -864,10 +999,10 @@ if id_emp_sel != st.session_state["id_empresa_activa"]:
 
 id_empresa_activa = int(st.session_state["id_empresa_activa"])
 fila_emp_act = df_empresas[df_empresas["id_empresa"] == id_empresa_activa].iloc[0]
-rol_actual = str(fila_emp_act["rol"]).strip().lower()
-es_admin = (rol_actual == "admin")
+rol_actual = str(fila_emp_act["rol"]).strip()
+es_admin = es_rol_admin(rol_actual)
 
-st.sidebar.caption(f"Permisos en esta empresa: **{'Administrador (Aprueba borrados)' if es_admin else 'Usuario (Solicita borrados)'}**")
+st.sidebar.caption(f"Rol activo: **{rol_actual}**")
 
 st.sidebar.divider()
 if st.sidebar.button("📊 Tablero y Carga Rápida", use_container_width=True):
@@ -926,12 +1061,14 @@ df_pendientes_borrado = leer_sql(
            cat.nombre_categoria,
            cc.nombre_centro,
            u_carga.nombre_usuario AS usuario_carga,
-           u_borra.nombre_usuario AS usuario_solicita_borrado
+           u_borra.nombre_usuario AS usuario_solicita_borrado,
+           eu_borra.rol AS rol_solicita_borrado
     FROM movimientos m
     LEFT JOIN categorias_gyc cat ON m.id_categoria = cat.id_categoria
     LEFT JOIN centros_costo cc ON m.id_centro = cc.id_centro
     LEFT JOIN usuarios u_carga ON m.id_usuario_carga = u_carga.id_usuario
     LEFT JOIN usuarios u_borra ON m.solicitado_borrado_por = u_borra.id_usuario
+    LEFT JOIN empresa_usuarios eu_borra ON (eu_borra.id_usuario = m.solicitado_borrado_por AND eu_borra.id_empresa = m.id_empresa)
     WHERE m.id_empresa = ? AND m.estado_registro = 'Pendiente_Borrado'
     ORDER BY m.fecha_solicitud_borrado DESC, m.id_movimiento DESC
     """,
@@ -955,17 +1092,31 @@ df_miembros = leer_sql(
 )
 conexion.close()
 
-# --- BANNER DE EMPRESA ---
-cuit_txt = f" | CUIT: {fila_emp_act['cuit']}" if fila_emp_act["cuit"] else ""
-rubro_txt = f" | Rubro: {fila_emp_act['rubro']}" if fila_emp_act["rubro"] else ""
-aviso_borrados_banner = ""
+# Filtrar solicitudes pendientes visibles según el tipo de admin:
+# - Administrador general / CEO ven todas.
+# - Administrador ventas / compras / legales ven las de su área (y las que no tienen admin específico).
+df_pendientes_para_mi = pd.DataFrame()
 if es_admin and not df_pendientes_borrado.empty:
-    aviso_borrados_banner = f" | ⚠️ <b>{len(df_pendientes_borrado)} borrado(s) por aprobar</b>"
+    if rol_actual in ("Administrador general", "CEO", "admin"):
+        df_pendientes_para_mi = df_pendientes_borrado.copy()
+    else:
+        def puede_aprobar_fila(rol_sol):
+            aprobadores = roles_aprobadores_para(rol_sol)
+            return rol_actual in aprobadores
+        df_pendientes_para_mi = df_pendientes_borrado[
+            df_pendientes_borrado["rol_solicita_borrado"].apply(puede_aprobar_fila)
+        ]
+
+# --- BANNER PROTAGONISTA DE EMPRESA (SIN RUBRO) ---
+cuit_txt = f" | CUIT: {fila_emp_act['cuit']}" if fila_emp_act["cuit"] else ""
+aviso_borrados_banner = ""
+if es_admin and not df_pendientes_para_mi.empty:
+    aviso_borrados_banner = f" | ⚠️ <b>{len(df_pendientes_para_mi)} borrado(s) por aprobar</b>"
 
 st.markdown(
     f'<div class="banner-empresa">'
-    f'<h3 style="margin:0; color:#6ee7b7;">🏢 {fila_emp_act["nombre_empresa"]}</h3>'
-    f'<p style="margin:4px 0 0 0; opacity:0.9;">Rol: <b>{rol_actual.upper()}</b>{cuit_txt}{rubro_txt}{aviso_borrados_banner}</p>'
+    f'<h1 class="banner-empresa-nombre">🏢 {fila_emp_act["nombre_empresa"]}</h1>'
+    f'<p class="banner-empresa-meta">Rol: <b>{rol_actual}</b>{cuit_txt}{aviso_borrados_banner}</p>'
     f'</div>',
     unsafe_allow_html=True
 )
@@ -1156,20 +1307,27 @@ if st.session_state["vista_actual"] == "tablero":
 elif st.session_state["vista_actual"] == "movimientos":
     st.subheader("📑 Libro de Movimientos")
 
-    if es_admin and not df_pendientes_borrado.empty:
+    # Panel exclusivo de ADMIN para habilitar o rechazar borrados solicitados
+    if es_admin and not df_pendientes_para_mi.empty:
         with st.container(border=True):
             st.markdown("### 🚨 Solicitudes de borrado pendientes de habilitación")
-            st.caption("Como administrador, decidí si se confirma el borrado definitivo o si el movimiento vuelve a estar activo.")
-            for _, pb in df_pendientes_borrado.iterrows():
+            st.caption("Revisá el motivo indicado por el usuario antes de habilitar el borrado definitivo.")
+            for _, pb in df_pendientes_para_mi.iterrows():
                 id_pb = int(pb["id_movimiento"])
+                motivo_txt = str(pb.get("motivo_solicitud_borrado") or "Sin motivo especificado")
+                rol_sol_txt = f" ({pb['rol_solicita_borrado']})" if pb.get("rol_solicita_borrado") else ""
+
                 c_info, c_ok, c_no = st.columns([4, 1, 1])
                 with c_info:
                     st.markdown(
                         f'<div class="borrado-card">'
                         f'<div><b>[{pb["tipo_movimiento"]}] {pb["descripcion"]}</b> — <span style="color:#fca5a5; font-weight:800;">${pb["monto_ars"]:,.2f}</span></div>'
-                        f'<div style="font-size:0.85rem; opacity:0.9; margin-top:4px;">'
+                        f'<div style="font-size:0.85rem; opacity:0.92; margin-top:4px;">'
                         f'📅 Comp: {pb["fecha_comprobante"]} | Cargó: <b>{pb["usuario_carga"] or "-"}</b> | '
-                        f'Solicitó borrar: <b>{pb["usuario_solicita_borrado"] or "usuario"}</b>'
+                        f'Solicitó borrar: <b>{pb["usuario_solicita_borrado"] or "usuario"}{rol_sol_txt}</b>'
+                        f'</div>'
+                        f'<div style="font-size:0.9rem; color:#fecaca; margin-top:6px;">'
+                        f'📝 <b>Motivo:</b> {motivo_txt}'
                         f'</div></div>',
                         unsafe_allow_html=True
                     )
@@ -1188,7 +1346,7 @@ elif st.session_state["vista_actual"] == "movimientos":
                         cursor = conexion.cursor()
                         ejecutar_sql(
                             cursor,
-                            "UPDATE movimientos SET estado_registro = 'Activo', solicitado_borrado_por = NULL, fecha_solicitud_borrado = NULL WHERE id_movimiento = ?",
+                            "UPDATE movimientos SET estado_registro = 'Activo', solicitado_borrado_por = NULL, fecha_solicitud_borrado = NULL, motivo_solicitud_borrado = NULL WHERE id_movimiento = ?",
                             (id_pb,),
                             tipo_bd
                         )
@@ -1282,19 +1440,65 @@ elif st.session_state["vista_actual"] == "movimientos":
                         st.rerun()
                 else:
                     if st.button("🔒 Solicitar borrar", key=f"sol_borrar_{id_m}", use_container_width=True):
-                        conexion, tipo_bd = obtener_conexion()
-                        cursor = conexion.cursor()
-                        ahora_str = datetime.utcnow().isoformat()
-                        ejecutar_sql(
-                            cursor,
-                            "UPDATE movimientos SET estado_registro = 'Pendiente_Borrado', solicitado_borrado_por = ?, fecha_solicitud_borrado = ? WHERE id_movimiento = ?",
-                            (id_usu_activo, ahora_str, id_m),
-                            tipo_bd
-                        )
-                        conexion.commit()
-                        conexion.close()
-                        st.warning("Solicitud enviada: un administrador debe habilitar el borrado.")
+                        st.session_state["mov_a_solicitar_borrado"] = id_m
                         st.rerun()
+
+            # Formulario desplegable con motivo obligatorio cuando un usuario pide borrar este movimiento
+            if not es_admin and st.session_state.get("mov_a_solicitar_borrado") == id_m:
+                with st.container(border=True):
+                    st.warning(f"🔒 **Solicitar borrado de:** {r['descripcion']} (${r['monto_ars']:,.2f})")
+                    with st.form(f"form_motivo_borrado_{id_m}"):
+                        motivo_in = st.text_input(
+                            "Motivo por el cual pedís borrar este movimiento *",
+                            placeholder="Ej. Carga duplicada, error de importe, comprobante anulado..."
+                        )
+                        c_env, c_can = st.columns(2)
+                        with c_env:
+                            btn_conf_sol = st.form_submit_button("Enviar solicitud y avisar por mail", type="primary", use_container_width=True)
+                        with c_can:
+                            btn_canc_sol = st.form_submit_button("Cancelar", use_container_width=True)
+
+                    if btn_canc_sol:
+                        st.session_state["mov_a_solicitar_borrado"] = None
+                        st.rerun()
+
+                    if btn_conf_sol:
+                        if not motivo_in.strip():
+                            st.error("⚠️ Tenés que escribir el motivo por el cual pedís borrar el movimiento.")
+                        else:
+                            conexion, tipo_bd = obtener_conexion()
+                            cursor = conexion.cursor()
+                            ahora_str = datetime.utcnow().isoformat()
+                            ejecutar_sql(
+                                cursor,
+                                """
+                                UPDATE movimientos
+                                SET estado_registro = 'Pendiente_Borrado',
+                                    solicitado_borrado_por = ?,
+                                    fecha_solicitud_borrado = ?,
+                                    motivo_solicitud_borrado = ?
+                                WHERE id_movimiento = ?
+                                """,
+                                (id_usu_activo, ahora_str, motivo_in.strip(), id_m),
+                                tipo_bd
+                            )
+                            conexion.commit()
+                            conexion.close()
+
+                            cant_mails, lista_admins = notificar_admins_solicitud_borrado(
+                                fila_emp_act["nombre_empresa"],
+                                df_miembros,
+                                usuario_activo,
+                                rol_actual,
+                                r,
+                                motivo_in.strip()
+                            )
+                            st.session_state["mov_a_solicitar_borrado"] = None
+                            if cant_mails > 0:
+                                st.success(f"Solicitud enviada y notificada por correo a: {', '.join(lista_admins)}.")
+                            else:
+                                st.warning("Solicitud registrada en el sistema (no se encontraron administradores con correo configurado para notificar).")
+                            st.rerun()
 
         out_xlsx = io.BytesIO()
         cols_export = [
@@ -1329,7 +1533,7 @@ elif st.session_state["vista_actual"] == "configuracion":
             "👥 Usuarios y Empresas"
         ])
     else:
-        st.info("Como rol **Usuario**, podés agregar nuevas cajas, áreas, categorías y proveedores/clientes, pero la gestión de usuarios y nuevas empresas corresponde a un **Admin**.")
+        st.info(f"Con el rol **{rol_actual}**, podés agregar nuevas cajas, áreas, categorías y proveedores/clientes. La gestión de roles y empresas corresponde a un rol Administrador o CEO.")
         tab1, tab2, tab3, tab4 = st.tabs([
             "🏦 Cuentas y Cajas",
             "🏢 Centros de Costo",
@@ -1435,11 +1639,11 @@ elif st.session_state["vista_actual"] == "configuracion":
 
             st.markdown("#### ➕ Vincular o cambiar rol de usuario en esta empresa")
             with st.form("form_vincular_usuario", clear_on_submit=True):
-                u_col1, u_col2 = st.columns([3, 1])
+                u_col1, u_col2 = st.columns([3, 2])
                 with u_col1:
                     identificador_usr = st.text_input("Usuario o correo electrónico (ya registrado en GyC)")
                 with u_col2:
-                    rol_nuevo_miembro = st.selectbox("Rol en la empresa", ["usuario", "admin"])
+                    rol_nuevo_miembro = st.selectbox("Rol en la empresa", ROLES_EMPRESA)
                 btn_vinc = st.form_submit_button("Guardar miembro / rol", type="primary", use_container_width=True)
 
             if btn_vinc:
