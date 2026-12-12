@@ -3,6 +3,9 @@ import sqlite3
 import pandas as pd
 import io
 import secrets
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
 from datetime import datetime, timedelta, date
 
 try:
@@ -28,6 +31,13 @@ for clave, valor_def in [
 ]:
     if clave not in st.session_state:
         st.session_state[clave] = valor_def
+
+CLAVES_PROVISORIAS_FACILES = [
+    "GyC1234",
+    "Control2026",
+    "Empresa123",
+    "Clave1234"
+]
 
 CUENTAS_INICIALES_EMPRESA = [
     ("Cuenta Bancaria Principal", "Banco", "ARS", 0.0),
@@ -268,6 +278,125 @@ def borrar_sesion_token(token: str):
     conexion.commit()
     conexion.close()
 
+# --- RECUPERACIÓN DE CUENTA CON CLAVE PROVISORIA ---
+def enviar_correo_simple(destinatario: str, asunto: str, cuerpo_texto: str):
+    smtp_cfg = st.secrets.get("email", {})
+    smtp_server = smtp_cfg.get("smtp_server", "smtp.gmail.com")
+    smtp_port = int(smtp_cfg.get("smtp_port", 587))
+    remitente = smtp_cfg.get("remitente", "")
+    password_remitente = smtp_cfg.get("password_app", "")
+
+    if not remitente or not password_remitente:
+        return False, "Falta configurar [email] remitente y password_app en Secrets."
+
+    msg = MIMEMultipart()
+    msg["From"] = remitente
+    msg["To"] = destinatario
+    msg["Subject"] = asunto
+    msg.attach(MIMEText(cuerpo_texto, "plain", "utf-8"))
+
+    try:
+        server = smtplib.SMTP(smtp_server, smtp_port, timeout=15)
+        server.starttls()
+        server.login(remitente, password_remitente)
+        server.sendmail(remitente, [destinatario], msg.as_string())
+        server.quit()
+        return True, "Enviado con éxito"
+    except Exception as e:
+        return False, str(e)
+
+def asignar_clave_provisoria_facil(nombre_usuario: str) -> str:
+    clave_facil = secrets.choice(CLAVES_PROVISORIAS_FACILES)
+    conexion, tipo_bd = obtener_conexion()
+    cursor = conexion.cursor()
+    ejecutar_sql(
+        cursor,
+        "UPDATE usuarios SET password = ?, debe_cambiar_password = 1 WHERE LOWER(nombre_usuario) = LOWER(?)",
+        (clave_facil, nombre_usuario),
+        tipo_bd
+    )
+    conexion.commit()
+    conexion.close()
+    return clave_facil
+
+def usuario_debe_cambiar_password(nombre_usuario: str) -> bool:
+    if not nombre_usuario:
+        return False
+    conexion, tipo_bd = obtener_conexion()
+    cursor = conexion.cursor()
+    ejecutar_sql(
+        cursor,
+        "SELECT COALESCE(debe_cambiar_password, 0) FROM usuarios WHERE LOWER(nombre_usuario) = LOWER(?)",
+        (nombre_usuario,),
+        tipo_bd
+    )
+    fila = cursor.fetchone()
+    conexion.close()
+    return bool(fila and int(fila[0]) == 1)
+
+def actualizar_password_definitiva(nombre_usuario: str, nueva_password: str):
+    conexion, tipo_bd = obtener_conexion()
+    cursor = conexion.cursor()
+    ejecutar_sql(
+        cursor,
+        "UPDATE usuarios SET password = ?, debe_cambiar_password = 0 WHERE LOWER(nombre_usuario) = LOWER(?)",
+        (nueva_password.strip(), nombre_usuario),
+        tipo_bd
+    )
+    conexion.commit()
+    conexion.close()
+
+def enviar_correo_recuperacion(usuario_encontrado: str, email_usuario: str, clave_provisoria: str):
+    destino_final = str(email_usuario).strip()
+    if not destino_final:
+        return False, "El usuario no tiene un correo electrónico válido registrado."
+    asunto = "🔑 Clave provisoria - GyC - Gastos y Control"
+    cuerpo = (
+        "Hola,\n\n"
+        "Recibimos una solicitud para recuperar tu cuenta en 'GyC - Gastos y Control'.\n\n"
+        "Datos de acceso:\n"
+        f"- Nombre de usuario: {usuario_encontrado}\n"
+        f"- Correo electrónico registrado: {destino_final}\n"
+        f"- Clave provisoria fácil: {clave_provisoria}\n\n"
+        "Al iniciar sesión con esta clave provisoria, la aplicación te pedirá que elijas una nueva contraseña definitiva.\n\n"
+        "Si no solicitaste este correo, podés ignorarlo.\n\n"
+        "Saludos,\n"
+        "GyC - Gastos y Control"
+    )
+    return enviar_correo_simple(destino_final, asunto, cuerpo)
+
+def renderizar_bloque_recuperacion(sufijo_key: str):
+    with st.expander("¿Te olvidaste tu cuenta o password?"):
+        st.markdown(
+            "<small>Ingresá tu correo registrado: te enviamos una clave provisoria fácil y al entrar te pedirá poner una nueva.</small>",
+            unsafe_allow_html=True
+        )
+        email_rec = st.text_input("Correo electrónico registrado", key=f"rec_email_{sufijo_key}")
+        if st.button("Enviar clave provisoria a mi correo", key=f"btn_rec_{sufijo_key}", use_container_width=True):
+            if email_rec.strip():
+                conexion, tipo_bd = obtener_conexion()
+                cursor = conexion.cursor()
+                ejecutar_sql(
+                    cursor,
+                    "SELECT nombre_usuario, email FROM usuarios WHERE LOWER(email) = LOWER(?)",
+                    (email_rec.strip(),),
+                    tipo_bd
+                )
+                res_recu = cursor.fetchone()
+                conexion.close()
+                if res_recu:
+                    usr_db, mail_db = res_recu
+                    clave_provisoria = asignar_clave_provisoria_facil(usr_db)
+                    exito, detalle_error = enviar_correo_recuperacion(usr_db, mail_db, clave_provisoria)
+                    if exito:
+                        st.success(f"✉️ Enviamos una clave provisoria fácil a {mail_db}. Al iniciar sesión deberás configurar tu nueva contraseña.")
+                    else:
+                        st.error(f"❌ Error al enviar el correo: {detalle_error}")
+                else:
+                    st.error("❌ No se encontró ningún usuario registrado con ese correo.")
+            else:
+                st.warning("Por favor, ingresá un correo válido.")
+
 token_url = st.query_params.get("session")
 if token_url:
     st.session_state["token_sesion"] = token_url
@@ -336,7 +465,12 @@ def crear_empresa_con_plantilla(id_usuario: int, nombre_emp: str, cuit: str, rub
 # --- ESTILOS ---
 st.markdown("""
     <style>
-    .block-container { padding-top: 2rem; padding-bottom: 2rem; padding-left: 3rem; padding-right: 3rem; }
+    .block-container {
+        padding-top: 2rem;
+        padding-bottom: 2rem;
+        padding-left: 3rem;
+        padding-right: 3rem;
+    }
     .gyc-title {
         font-size: 4.2rem !important;
         font-weight: 900 !important;
@@ -382,6 +516,47 @@ st.markdown("""
     }
     .mov-ingreso { border-left-color: #22d3ee; }
     .mov-transferencia { border-left-color: #a78bfa; }
+
+    @media (max-width: 768px) {
+        .block-container {
+            padding-top: 1.2rem !important;
+            padding-bottom: 2rem !important;
+            padding-left: 0.9rem !important;
+            padding-right: 0.9rem !important;
+        }
+        .gyc-title {
+            font-size: 2.15rem !important;
+            margin-top: 2.2rem !important;
+            margin-left: 2.2rem !important;
+            letter-spacing: -1.2px !important;
+        }
+        .gyc-subtitle {
+            font-size: 0.98rem !important;
+            margin-left: 2.2rem !important;
+            margin-bottom: 16px !important;
+        }
+        .banner-empresa {
+            padding: 15px 16px !important;
+            margin-bottom: 16px !important;
+        }
+        .banner-empresa h3 {
+            font-size: 1.25rem !important;
+        }
+        .stTextInput label, .stSelectbox label, .stDateInput label, .stNumberInput label, .stRadio label {
+            font-size: 1.05rem !important;
+        }
+        div[data-testid="stForm"] button, .stButton button {
+            min-height: 46px !important;
+            font-size: 16px !important;
+        }
+        .caja-card > div, .mov-card > div {
+            flex-wrap: wrap !important;
+            gap: 6px !important;
+        }
+        h1, h2, h3 {
+            margin-left: 0.2rem !important;
+        }
+    }
     </style>
 """, unsafe_allow_html=True)
 
@@ -422,6 +597,7 @@ if usuario_activo is None or fila_usuario.empty:
                     st.session_state["token_sesion"] = tok
                     st.query_params["session"] = tok
                     st.rerun()
+            renderizar_bloque_recuperacion("pantalla")
         else:
             with st.form("form_reg_gyc"):
                 r_nom = st.text_input("Nombre")
@@ -457,6 +633,25 @@ if usuario_activo is None or fila_usuario.empty:
                         st.session_state["token_sesion"] = tok
                         st.query_params["session"] = tok
                         st.rerun()
+    st.stop()
+
+if usuario_debe_cambiar_password(usuario_activo):
+    with st.container(border=True):
+        st.warning("🔑 **Ingresaste con clave provisoria.** Por seguridad, elegí tu nueva contraseña antes de continuar.")
+        with st.form("form_nueva_password_obligatoria"):
+            nueva_pwd = st.text_input("Nueva contraseña", type="password")
+            conf_nueva_pwd = st.text_input("Confirmar nueva contraseña", type="password")
+            btn_cambiar_pwd = st.form_submit_button("Guardar nueva contraseña", type="primary", use_container_width=True)
+
+        if btn_cambiar_pwd:
+            if not nueva_pwd.strip():
+                st.error("⚠️ La nueva contraseña no puede estar vacía.")
+            elif nueva_pwd != conf_nueva_pwd:
+                st.error("❌ Las contraseñas no coinciden.")
+            else:
+                actualizar_password_definitiva(usuario_activo, nueva_pwd)
+                st.success("¡Contraseña actualizada! Ya podés usar GyC.")
+                st.rerun()
     st.stop()
 
 # --- USUARIO AUTENTICADO ---
